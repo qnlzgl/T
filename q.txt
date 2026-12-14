@@ -1,0 +1,243 @@
+import json
+import os
+import time
+import uuid
+from pathlib import Path
+from typing import Optional
+
+import httpx
+import uvicorn
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse, StreamingResponse
+
+app = FastAPI()
+
+# 根据证书 SAN 列表，企业网关代理的是 api.github.com 与 api.business.githubcopilot.com
+TOKEN_ENDPOINT = os.environ.get(
+    "COPILOT_TOKEN_URL",
+    "https://api.github.com/copilot_internal/v2/token",
+)
+CHAT_ENDPOINT = os.environ.get(
+    "COPILOT_CHAT_URL",
+    "https://api.business.githubcopilot.com/chat/completions",
+)
+
+# 上游企业代理（只对本脚本生效，OpenCode 及其子进程完全无代理环境变量）
+# 如果想顺便用你本地 18080 的 mitmproxy 抓包观察，启动时设 BRIDGE_UPSTREAM_PROXY=http://127.0.0.1:18080
+CORPORATE_PROXY: Optional[str] = os.environ.get(
+    "BRIDGE_UPSTREAM_PROXY",
+    "http://prod.dev-gateway.site.gs.com:8080",
+) or None
+
+# 监听端口（避开 mitmproxy 占用的 18080）
+BRIDGE_PORT = int(os.environ.get("BRIDGE_PORT", "18088"))
+
+# 会话级固定 ID（对齐 PyCharm Copilot 抓包）
+MACHINE_ID = os.environ.get(
+    "COPILOT_MACHINE_ID",
+    "403451165e074bbde4f57d36b1837a5933d4504caa98dddeef7c596b9d8977b4",
+)
+SESSION_ID = os.environ.get("COPILOT_SESSION_ID", str(uuid.uuid4()))
+
+BASE_HEADERS = {
+    "content-type": "application/json",
+    "copilot-integration-id": "jetbrains-chat",
+    "copilot-language-server-version": "1.420.0",
+    "editor-plugin-version": "copilot-intellij/1.5.64-243",
+    "editor-version": "JetBrains-PY/252.27397.106",
+    "openai-intent": "conversation-panel",
+    "openai-organization": "github-copilot",
+    "user-agent": "GitHubCopilot/1.420.0",
+    "vscode-machineid": MACHINE_ID,
+    "vscode-sessionid": SESSION_ID,
+    "x-github-api-version": "2025-05-01",
+    "x-interaction-type": "conversation-agent",
+}
+
+_token_cache = {"token": "", "expires_at": 0}
+
+
+def get_ca_verify() -> bool | str:
+    """支持手动关闭校验 (BRIDGE_SSL_VERIFY=false) 或自动定位企业根证书。"""
+    if os.environ.get("BRIDGE_SSL_VERIFY", "").lower() in ("0", "false", "no"):
+        return False
+    for env_var in ("REQUESTS_CA_BUNDLE", "SSL_CERT_FILE", "CURL_CA_BUNDLE"):
+        val = os.environ.get(env_var)
+        if val and os.path.isfile(val):
+            return val
+    for common_path in (
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/etc/pki/tls/certs/ca-bundle.crt",
+    ):
+        if os.path.isfile(common_path):
+            return common_path
+    return True
+
+
+def _find_gh_token_in_obj(obj) -> Optional[str]:
+    """递归从 JSON 对象中查找 gho_ / ghu_ 开头的 OAuth Token。"""
+    if isinstance(obj, str) and obj.startswith(("gho_", "ghu_")):
+        return obj
+    if isinstance(obj, dict):
+        for v in obj.values():
+            found = _find_gh_token_in_obj(v)
+            if found:
+                return found
+    if isinstance(obj, list):
+        for item in obj:
+            found = _find_gh_token_in_obj(item)
+            if found:
+                return found
+    return None
+
+
+def load_oauth_token() -> str:
+    if os.environ.get("GITHUB_COPILOT_TOKEN"):
+        return os.environ["GITHUB_COPILOT_TOKEN"].strip()
+
+    home = Path.home()
+    candidate_files = [
+        home / ".local" / "share" / "opencode" / "auth.json",
+        home / ".config" / "github-copilot" / "hosts.json",
+        home / ".config" / "github-copilot" / "apps.json",
+    ]
+    for path in candidate_files:
+        if not path.is_file():
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            token = _find_gh_token_in_obj(data)
+            if token:
+                print(f"[bridge] Loaded OAuth token from {path}")
+                return token
+        except Exception:
+            continue
+
+    raise RuntimeError(
+        "未自动找到 gho_/ghu_ OAuth Token，请通过环境变量传入：GITHUB_COPILOT_TOKEN=gho_..."
+    )
+
+
+OAUTH_TOKEN = load_oauth_token()
+CA_VERIFY = get_ca_verify()
+
+
+async def get_session_token(force_refresh: bool = False) -> str:
+    """用 gho_ OAuth Token 换取短效 tid=... Session Token，过期前 60 秒自动刷新。"""
+    now = int(time.time())
+    if not force_refresh and _token_cache["token"] and now < _token_cache["expires_at"] - 60:
+        return _token_cache["token"]
+
+    exchange_headers = {
+        "authorization": f"token {OAUTH_TOKEN}",
+        "editor-version": BASE_HEADERS["editor-version"],
+        "editor-plugin-version": BASE_HEADERS["editor-plugin-version"],
+        "user-agent": BASE_HEADERS["user-agent"],
+        "accept": "application/json",
+    }
+
+    async with httpx.AsyncClient(
+        http2=True, proxy=CORPORATE_PROXY, verify=CA_VERIFY, timeout=30.0
+    ) as client:
+        resp = await client.get(TOKEN_ENDPOINT, headers=exchange_headers)
+        if resp.status_code != 200:
+            raise HTTPException(
+                status_code=502,
+                detail=f"Token exchange failed ({resp.status_code}): {resp.text}",
+            )
+        payload = resp.json()
+        _token_cache["token"] = payload["token"]
+        _token_cache["expires_at"] = int(payload.get("expires_at", now + 1500))
+        print(f"[bridge] Refreshed tid token, expires_at={_token_cache['expires_at']}")
+        return _token_cache["token"]
+
+
+def build_upstream_headers(session_token: str, body_json: dict) -> dict:
+    # 如果最后一条消息是 tool/assistant（Agent 连续调用），标为 agent；用户新提问标为 user
+    messages = body_json.get("messages") or []
+    last_role = messages[-1].get("role") if messages and isinstance(messages[-1], dict) else "user"
+    initiator = "user" if last_role == "user" else "agent"
+
+    return {
+        **BASE_HEADERS,
+        "authorization": f"Bearer {session_token}",
+        "x-initiator": initiator,
+        "x-interaction-id": str(uuid.uuid4()),
+        "x-request-id": str(uuid.uuid4()),
+    }
+
+
+async def _handle_chat_completions(request: Request):
+    raw_body = await request.body()
+    try:
+        body_json = json.loads(raw_body)
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid JSON body")
+
+    is_stream = bool(body_json.get("stream", False))
+    session_token = await get_session_token()
+    headers = build_upstream_headers(session_token, body_json)
+
+    if is_stream:
+        async def event_stream():
+            async with httpx.AsyncClient(
+                http2=True, proxy=CORPORATE_PROXY, verify=CA_VERIFY, timeout=300.0
+            ) as client:
+                async with client.stream(
+                    "POST", CHAT_ENDPOINT, content=raw_body, headers=headers
+                ) as upstream_resp:
+                    if upstream_resp.status_code != 200:
+                        err_bytes = await upstream_resp.aread()
+                        print(f"[bridge] Upstream {upstream_resp.status_code}: {err_bytes[:500]}")
+                        yield (
+                            f"data: {json.dumps({'error': {'status': upstream_resp.status_code, 'message': err_bytes.decode(errors='replace')}})}\n\n"
+                        ).encode()
+                        return
+                    async for chunk in upstream_resp.aiter_bytes():
+                        yield chunk
+
+        return StreamingResponse(event_stream(), media_type="text/event-stream")
+
+    async with httpx.AsyncClient(
+        http2=True, proxy=CORPORATE_PROXY, verify=CA_VERIFY, timeout=300.0
+    ) as client:
+        upstream_resp = await client.post(CHAT_ENDPOINT, content=raw_body, headers=headers)
+        if "application/json" in upstream_resp.headers.get("content-type", ""):
+            return JSONResponse(content=upstream_resp.json(), status_code=upstream_resp.status_code)
+        return JSONResponse(
+            content={"raw": upstream_resp.text}, status_code=upstream_resp.status_code
+        )
+
+
+@app.post("/v1/chat/completions")
+@app.post("/chat/completions")
+async def chat_completions(request: Request):
+    return await _handle_chat_completions(request)
+
+
+@app.get("/v1/models")
+async def list_models():
+    return {
+        "object": "list",
+        "data": [
+            {"id": "claude-opus-5.5", "object": "model", "owned_by": "github-copilot"},
+            {"id": "claude-opus-4.7", "object": "model", "owned_by": "github-copilot"},
+            {"id": "claude-sonnet-4.6", "object": "model", "owned_by": "github-copilot"},
+        ],
+    }
+
+
+@app.get("/health")
+async def health():
+    return {
+        "status": "ok",
+        "oauth_loaded": bool(OAUTH_TOKEN),
+        "upstream_proxy": CORPORATE_PROXY,
+        "ca_verify": str(CA_VERIFY),
+    }
+
+
+if __name__ == "__main__":
+    print(f"[bridge] Listening on http://127.0.0.1:{BRIDGE_PORT} -> {CHAT_ENDPOINT}")
+    print(f"[bridge] Upstream proxy: {CORPORATE_PROXY}, CA verify: {CA_VERIFY}")
+    uvicorn.run(app, host="127.0.0.1", port=BRIDGE_PORT)
